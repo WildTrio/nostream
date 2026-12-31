@@ -1,18 +1,18 @@
-//! The `/metrics` SSE snapshot. Mirrors the `unavailable` half of `src/utils/admin-metrics.ts`.
+//! The `/admin/metrics` SSE snapshot. Mirrors `src/utils/admin-metrics.ts`.
 //!
-//! shortcut: the snapshot is the capture's unavailable shape with real health, upgrade when the
-//! relay grows accepted/rejected counters or a Prometheus endpoint (ADR 0014, D5).
-//!
-//! The capture assembles its snapshot from Prometheus queries; the Rust process has neither a
-//! Prometheus endpoint nor accepted/rejected counters (D5), so what it emits is the shape the
-//! capture itself emits when collection fails — `status: "unavailable"`, the seven numeric keys
-//! at zero, the real health objects and `prometheus.available: false` — which the console's
-//! `updateSnapshot` renders (`dashboard.js:1597-1634` accepts any parsable object).
+//! When [`PrometheusMetrics`] is wired (ADR 0021), the snapshot fills `eventsAcceptedTotal`,
+//! `eventsRejectedTotal` (summed across [`REJECT_LABELS`]) and `activeConnections` from the
+//! relay's in-process counters and reports `health.status` instead of `"unavailable"`. The rate
+//! and host-resource fields (`eventsPerSecond`, `eventsRejectedPerSecond`, `cpuLoadPercent`,
+//! `memoryUsedMb`) stay `0` and `prometheus.available` stays `false` because no query runs.
+//! When no counters are wired, it emits the capture's unavailable shape.
 
 use std::time::Duration;
 
+use nostream_relay::metrics::REJECT_LABELS;
 use serde_json::{Value, json};
 
+use crate::state::PrometheusMetrics;
 use crate::utils::health::HealthSnapshot;
 
 /// `DEFAULT_ADMIN_METRICS_SSE_INTERVAL_MS` (`src/utils/admin-metrics.ts:163-171`).
@@ -49,12 +49,54 @@ fn empty_metrics() -> Value {
     })
 }
 
-/// The snapshot one SSE frame carries (`createUnavailableAdminMetricsSnapshot`).
+/// The snapshot one SSE frame carries when no relay counters are wired
+/// (`createUnavailableAdminMetricsSnapshot`).
 pub fn unavailable_snapshot(now_ms: u64, health: &HealthSnapshot) -> Value {
+    snapshot(now_ms, health, None)
+}
+
+/// The snapshot one SSE frame carries: live accepted/rejected/connection counts and
+/// `health.status` when [`PrometheusMetrics`] is wired, or the capture's unavailable shape when
+/// it is not.
+pub fn snapshot(
+    now_ms: u64,
+    health: &HealthSnapshot,
+    metrics: Option<&PrometheusMetrics>,
+) -> Value {
+    let Some(metrics) = metrics else {
+        return json!({
+            "timestamp": now_ms,
+            "status": "unavailable",
+            "metrics": empty_metrics(),
+            "health": {
+                "database": health.database,
+            },
+            "prometheus": {
+                "available": false,
+                "error": PROMETHEUS_ERROR,
+            },
+        });
+    };
+
+    let events_accepted_total = metrics.counters.events_accepted();
+    let events_rejected_total = REJECT_LABELS
+        .iter()
+        .map(|label| metrics.counters.events_rejected(label))
+        .fold(0u64, u64::saturating_add);
+    let active_connections = metrics.connections.live_total();
+
     json!({
         "timestamp": now_ms,
-        "status": "unavailable",
-        "metrics": empty_metrics(),
+        "status": health.status,
+        "metrics": {
+            "eventsPerSecond": 0,
+            "eventsRejectedPerSecond": 0,
+            "eventsAcceptedTotal": events_accepted_total,
+            "eventsRejectedTotal": events_rejected_total,
+            "activeConnections": active_connections,
+            "cpuLoadPercent": 0,
+            "memoryUsedMb": 0,
+        },
         "health": {
             "database": health.database,
         },
@@ -112,5 +154,59 @@ mod tests {
         assert!(snapshot["health"].get("redis").is_none());
         assert_eq!(snapshot["prometheus"]["available"], json!(false));
         assert!(snapshot["prometheus"]["error"].is_string());
+    }
+
+    #[test]
+    fn the_snapshot_carries_live_counters_and_health_status() {
+        use std::sync::Arc;
+
+        use nostream_relay::connection_cap::ConnectionCap;
+        use nostream_relay::metrics::RelayMetrics;
+
+        let counters = Arc::new(RelayMetrics::default());
+        counters.event_accepted();
+        counters.event_accepted();
+        counters.event_rejected("invalid: bad event");
+        counters.event_rejected("blocked: pubkey banned");
+
+        let connections = Arc::new(ConnectionCap::new(usize::MAX));
+        let _slot = connections.acquire("127.0.0.1").expect("a connection slot");
+
+        let wired = PrometheusMetrics {
+            token: None,
+            counters,
+            connections,
+        };
+
+        let ok_health = HealthSnapshot {
+            status: "ok",
+            uptime_seconds: 3,
+            worker: WorkerIdentity {
+                r#type: "primary".to_owned(),
+                index: None,
+            },
+            database: DependencyHealth { ok: true },
+        };
+        let live = snapshot(1_700_000_000_000, &ok_health, Some(&wired));
+        assert_eq!(live["status"], json!("ok"));
+        assert_eq!(live["metrics"]["eventsAcceptedTotal"], json!(2));
+        assert_eq!(live["metrics"]["eventsRejectedTotal"], json!(2));
+        assert_eq!(live["metrics"]["activeConnections"], json!(1));
+        assert_eq!(live["metrics"].as_object().unwrap().len(), 7);
+        assert_eq!(live["health"]["database"]["ok"], json!(true));
+        assert_eq!(live["prometheus"]["available"], json!(false));
+
+        let degraded_health = HealthSnapshot {
+            status: "degraded",
+            uptime_seconds: 3,
+            worker: WorkerIdentity {
+                r#type: "primary".to_owned(),
+                index: None,
+            },
+            database: DependencyHealth { ok: false },
+        };
+        let degraded = snapshot(1_700_000_000_000, &degraded_health, Some(&wired));
+        assert_eq!(degraded["status"], json!("degraded"));
+        assert_eq!(degraded["health"]["database"]["ok"], json!(false));
     }
 }

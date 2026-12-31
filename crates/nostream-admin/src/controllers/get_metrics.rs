@@ -22,9 +22,10 @@ fn frame(snapshot: &serde_json::Value) -> Bytes {
 
 async fn snapshot(state: &AdminState) -> Bytes {
     let health = crate::utils::health::collect(state).await;
-    frame(&crate::utils::metrics::unavailable_snapshot(
+    frame(&crate::utils::metrics::snapshot(
         state.clock().now_ms(),
         &health,
+        state.prometheus_metrics().map(Arc::as_ref),
     ))
 }
 
