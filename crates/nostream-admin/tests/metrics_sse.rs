@@ -1,13 +1,17 @@
 //! AC16 — the metrics stream: `text/event-stream`, one frame immediately and one per interval,
-//! each parsing as the shape R7 orders (D5's `unavailable` snapshot).
+//! each carrying live relay counters when wired or D5's `unavailable` snapshot otherwise.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::{Fixture, TestServer};
+use nostream_admin::PrometheusMetrics;
+use nostream_relay::connection_cap::ConnectionCap;
+use nostream_relay::metrics::RelayMetrics;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -99,4 +103,51 @@ async fn the_stream_opens_with_the_unavailable_snapshot_and_repeats_it() {
         .await
         .expect("a second frame within the interval");
     assert_eq!(payload(&second)["status"], "unavailable");
+}
+
+#[tokio::test]
+async fn the_stream_carries_the_counters_when_the_scrape_endpoint_is_wired() {
+    let counters = Arc::new(RelayMetrics::default());
+    counters.event_accepted();
+    counters.event_accepted();
+    counters.event_rejected("invalid: bad event");
+
+    let connections = Arc::new(ConnectionCap::new(usize::MAX));
+    let _slot = connections.acquire("127.0.0.1").expect("a connection slot");
+
+    let fixture = Fixture {
+        metrics_interval: Duration::from_millis(1_000),
+        metrics: Some(Arc::new(PrometheusMetrics {
+            token: None,
+            counters,
+            connections: Arc::clone(&connections),
+        })),
+        ..Fixture::default()
+    };
+    let server = TestServer::start_with(fixture).await;
+    let cookie = server.login().await;
+
+    let mut stream = TcpStream::connect(server.addr).await.expect("connect");
+    let request =
+        format!("GET /admin/metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {cookie}\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+
+    let head = common::read_head(&mut stream).await;
+    let (status, _) = common::parse_head(&head);
+    assert_eq!(status, 200);
+
+    let first = tokio::time::timeout(Duration::from_secs(1), read_frame(&mut stream))
+        .await
+        .expect("the first frame within a second");
+    let snapshot = payload(&first);
+    assert_ne!(snapshot["status"], "unavailable", "{snapshot}");
+    assert!(
+        matches!(snapshot["status"].as_str(), Some("ok" | "degraded")),
+        "{snapshot}"
+    );
+    assert_eq!(snapshot["metrics"]["eventsAcceptedTotal"], 2);
+    assert_eq!(snapshot["metrics"]["eventsRejectedTotal"], 1);
+    assert_eq!(snapshot["metrics"]["activeConnections"], 1);
+    assert_eq!(snapshot["metrics"].as_object().expect("metrics").len(), 7);
+    assert_eq!(snapshot["prometheus"]["available"], false);
 }
