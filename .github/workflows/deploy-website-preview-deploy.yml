@@ -1,0 +1,279 @@
+name: Deploy Website Preview (Trusted)
+
+# Privileged half of the per-PR site preview split (#890).
+#
+# Runs only on `workflow_run` from the default branch after
+# `Deploy Website Preview` completes. Never checks out or executes fork code:
+# it checks out `main` for the wrangler config and retry script, verifies the
+# PR number, head SHA, and repository against the GitHub API, safely unpacks
+# the static build artifact (rejecting symlinks and path traversal), and
+# deploys or deletes `nostream-web-pr-<n>`.
+#
+# Requires the `website-preview` GitHub environment with CLOUDFLARE_API_TOKEN
+# (Workers Scripts edit) and CLOUDFLARE_ACCOUNT_ID. While the environment is
+# absent, this workflow skips with a notice instead of failing.
+
+on:
+  workflow_run:
+    workflows:
+      - Deploy Website Preview
+    types:
+      - completed
+
+concurrency:
+  group: website-preview-deploy-${{ github.event.workflow_run.head_repository.id || 'unknown' }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  deploy:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    environment: website-preview
+    steps:
+      - name: Resolve and verify PR preview request
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_HEAD_REPO_ID: ${{ github.event.workflow_run.head_repository.id }}
+        run: |
+          set -eu
+          if ! gh api "repos/$REPO/environments/website-preview" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::website-preview environment does not exist yet — PR preview skipped. Create it with CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID to enable previews."
+            exit 0
+          fi
+
+          # Find the single preview artifact uploaded by this workflow_run.
+          MATCHES=$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100" \
+            --jq '[.artifacts[] | select(.expired == false and (.name | test("^website-preview-(closed-)?[1-9][0-9]*$"))) | {id, name}]')
+          COUNT=$(printf '%s' "$MATCHES" | jq 'length')
+          if [ "$COUNT" -ne 1 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::expected 1 preview artifact on run $RUN_ID, found $COUNT — skipping."
+            exit 0
+          fi
+
+          ARTIFACT_ID=$(printf '%s' "$MATCHES" | jq -r '.[0].id')
+          ARTIFACT_NAME=$(printf '%s' "$MATCHES" | jq -r '.[0].name')
+          if [[ "$ARTIFACT_NAME" =~ ^website-preview-closed-([1-9][0-9]*)$ ]]; then
+            ACTION="cleanup"
+            PR_NUMBER="${BASH_REMATCH[1]}"
+          elif [[ "$ARTIFACT_NAME" =~ ^website-preview-([1-9][0-9]*)$ ]]; then
+            ACTION="deploy"
+            PR_NUMBER="${BASH_REMATCH[1]}"
+          else
+            echo "::error::unexpected artifact name: $ARTIFACT_NAME" >&2
+            exit 1
+          fi
+
+          # Verify the PR metadata directly against the GitHub API so a fork
+          # cannot spoof another PR's preview name or overwrite a newer build.
+          PR_JSON=$(gh api "repos/$REPO/pulls/$PR_NUMBER")
+          PR_STATE=$(printf '%s' "$PR_JSON" | jq -r '.state')
+          PR_HEAD_SHA=$(printf '%s' "$PR_JSON" | jq -r '.head.sha')
+          PR_HEAD_REPO_ID=$(printf '%s' "$PR_JSON" | jq -r '.head.repo.id // empty')
+
+          if [ "$PR_HEAD_SHA" != "$RUN_HEAD_SHA" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::PR #$PR_NUMBER head ($PR_HEAD_SHA) does not match run head ($RUN_HEAD_SHA) — skipping stale or mismatched run."
+            exit 0
+          fi
+
+          if [ -n "$RUN_HEAD_REPO_ID" ] && [ -n "$PR_HEAD_REPO_ID" ] && [ "$RUN_HEAD_REPO_ID" != "$PR_HEAD_REPO_ID" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::PR #$PR_NUMBER head repository ($PR_HEAD_REPO_ID) does not match run repository ($RUN_HEAD_REPO_ID) — skipping."
+            exit 0
+          fi
+
+          if [ "$ACTION" = "deploy" ] && [ "$PR_STATE" != "open" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::PR #$PR_NUMBER is $PR_STATE — skipping deploy."
+            exit 0
+          fi
+
+          if [ "$ACTION" = "cleanup" ] && [ "$PR_STATE" != "closed" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::PR #$PR_NUMBER is $PR_STATE — skipping cleanup."
+            exit 0
+          fi
+
+          {
+            echo "skip=false"
+            echo "action=$ACTION"
+            echo "pr_number=$PR_NUMBER"
+            echo "artifact_id=$ARTIFACT_ID"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout trusted default branch
+        if: steps.resolve.outputs.skip == 'false'
+        uses: actions/checkout@v4.4.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4.3.0
+        if: steps.resolve.outputs.skip == 'false'
+
+      - uses: actions/setup-node@v4.4.0
+        if: steps.resolve.outputs.skip == 'false'
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install workspace dependencies from trusted branch
+        if: steps.resolve.outputs.skip == 'false'
+        run: pnpm install --frozen-lockfile
+
+      - name: Download and safely unpack preview artifact
+        if: steps.resolve.outputs.skip == 'false' && steps.resolve.outputs.action == 'deploy'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ARTIFACT_ID: ${{ steps.resolve.outputs.artifact_id }}
+        run: |
+          set -eu
+          ZIP_PATH="$RUNNER_TEMP/website-preview.zip"
+          DEST_DIR="$RUNNER_TEMP/preview-dist"
+          gh api "repos/$REPO/actions/artifacts/$ARTIFACT_ID/zip" > "$ZIP_PATH"
+          python3 - "$ZIP_PATH" "$DEST_DIR" <<'PY'
+          import os, stat, sys, zipfile
+          from pathlib import PurePosixPath
+
+          zip_path, dest_dir = sys.argv[1], sys.argv[2]
+          os.makedirs(dest_dir, exist_ok=True)
+          dest_real = os.path.realpath(dest_dir)
+
+          with zipfile.ZipFile(zip_path) as zf:
+              for info in zf.infolist():
+                  name = info.filename
+                  if name.startswith("/") or name.startswith("\\") or "\\" in name:
+                      raise SystemExit(f"refusing unsafe archive path: {name!r}")
+                  parts = PurePosixPath(name).parts
+                  if not parts:
+                      continue
+                  if ".." in parts:
+                      raise SystemExit(f"refusing path traversal in archive: {name!r}")
+                  mode = info.external_attr >> 16
+                  if stat.S_ISLNK(mode):
+                      raise SystemExit(f"refusing symlink in archive: {name!r}")
+                  if info.is_dir():
+                      continue
+                  if stat.S_IFMT(mode) not in (0, stat.S_IFREG):
+                      raise SystemExit(f"refusing non-regular file in archive: {name!r}")
+                  target = os.path.realpath(os.path.join(dest_real, *parts))
+                  if os.path.commonpath([dest_real, target]) != dest_real:
+                      raise SystemExit(f"archive entry escapes destination: {name!r}")
+                  os.makedirs(os.path.dirname(target), exist_ok=True)
+                  with zf.open(info) as src, open(target, "wb") as dst:
+                      dst.write(src.read())
+          PY
+          rm -rf website/site/dist
+          mv "$DEST_DIR" website/site/dist
+          rm -f "$ZIP_PATH"
+
+      - name: Deploy the preview worker
+        if: steps.resolve.outputs.skip == 'false' && steps.resolve.outputs.action == 'deploy'
+        working-directory: website/site
+        timeout-minutes: 12
+        env:
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/deploy-with-retry.sh" \
+            pnpm exec wrangler deploy \
+            --config wrangler.preview.jsonc \
+            --name "nostream-web-pr-$PR_NUMBER"
+
+      - name: Purge the preview's CDN cache
+        if: steps.resolve.outputs.skip == 'false' && steps.resolve.outputs.action == 'deploy'
+        continue-on-error: true
+        env:
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_ZONE_ID" ]; then
+            echo "::notice::CLOUDFLARE_ZONE_ID is not set for the website-preview environment — preview deployed, cache purge skipped. Add it as an environment VARIABLE (the zone id is on the ema.tnsor.network zone Overview page) to enable purging."
+            exit 0
+          fi
+          body="{\"prefixes\":[\"ema.tnsor.network/preview/$PR_NUMBER/\"]}"
+          code=$(curl -sS -o /tmp/purge.json -w '%{http_code}' \
+            -X POST "https://api.cloudflare.com/client/v4/zones/$CLOUDFLARE_ZONE_ID/purge_cache" \
+            -H "authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            -H 'content-type: application/json' \
+            --data "$body")
+          if [ "$code" = "200" ]; then
+            echo "purged https://ema.tnsor.network/preview/$PR_NUMBER/ (prefix)"
+          else
+            echo "::warning::cache purge answered HTTP $code — $(head -c 400 /tmp/purge.json)"
+          fi
+
+      - name: Link the preview on the PR
+        if: steps.resolve.outputs.skip == 'false' && steps.resolve.outputs.action == 'deploy'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+          URL: https://ema.tnsor.network/preview/${{ steps.resolve.outputs.pr_number }}/
+          WORKER_URL: https://nostream-web-pr-${{ steps.resolve.outputs.pr_number }}.cameri.workers.dev/preview/${{ steps.resolve.outputs.pr_number }}/
+          MARKER: <!-- site-preview-comment -->
+        run: |
+          COMMENT_ID=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
+            --jq '.[] | select(.body | startswith(env.MARKER)) | .id' | tail -1)
+          BODY="${MARKER}
+          🔍 Site preview for this PR (includes all changes on this branch): ${WORKER_URL}
+
+          The ${URL} form serves the same build once this PR merges — the production router that proxies /preview/* ships with it.
+
+          Updates with every push to this PR; deleted when the PR closes."
+          if [ -n "$COMMENT_ID" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$COMMENT_ID" -f body="$BODY" >/dev/null
+            echo "updated comment $COMMENT_ID"
+          else
+            gh pr comment "$PR_NUMBER" --repo "$REPO" --body "$BODY" >/dev/null
+            echo "created new preview comment"
+          fi
+
+      - name: Delete the preview worker
+        if: steps.resolve.outputs.skip == 'false' && steps.resolve.outputs.action == 'cleanup'
+        working-directory: website/site
+        env:
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          pnpm exec wrangler delete --config wrangler.preview.jsonc --force \
+            --name "nostream-web-pr-$PR_NUMBER" \
+          || echo "preview worker already absent"
+
+      - name: Note the cleanup on the PR
+        if: steps.resolve.outputs.skip == 'false' && steps.resolve.outputs.action == 'cleanup'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+          MARKER: <!-- site-preview-comment -->
+        run: |
+          COMMENT_ID=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
+            --jq '.[] | select(.body | startswith(env.MARKER)) | .id' | tail -1)
+          BODY="${MARKER}
+          🧹 Site preview for this PR was deleted (PR closed)."
+          if [ -n "$COMMENT_ID" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$COMMENT_ID" -f body="$BODY" >/dev/null
+          else
+            gh pr comment "$PR_NUMBER" --repo "$REPO" --body "$BODY" >/dev/null || true
+          fi
